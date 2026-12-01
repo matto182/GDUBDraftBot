@@ -467,6 +467,18 @@ def load_lobby_state_from_db(guild_id, players, lobby, waiting_room):
     return row[0] if row and row[0] else None
 
 
+def signed_player_names():
+    """Names to prefetch after a restart, including persisted waiting rooms."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        return [row[0] for row in conn.execute("""
+            SELECT DISTINCT p.ign FROM lobby_state l
+            JOIN players p ON p.discord_id = l.user_id
+        """)]
+    finally:
+        conn.close()
+
+
 # ========================================================================
 # DRAFT RECORDING AND PLAYER STATS
 # ========================================================================

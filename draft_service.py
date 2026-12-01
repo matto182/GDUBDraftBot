@@ -47,9 +47,11 @@ def get_state(guild_id):
 # ========================================================================
 
 from database import load_players_into
+from player_elo import PlayerEloCache
 
 
 players = {}
+player_elo = PlayerEloCache()
 bot_client = None
 
 
@@ -815,6 +817,7 @@ async def signup_player(interaction: discord.Interaction, silent=False):
 
     state.last_signup_time = time.time()
     save_lobby_state(guild_id)
+    player_elo.prefetch(players[user_id]["ign"])
 
     if not was_full and _lobby_is_full(state):
         queue_lobby_full_notification(guild_id)
@@ -1302,14 +1305,16 @@ async def run_startdraft(interaction: discord.Interaction):
     # interaction-response window. Deferring is also harmless for small drafts.
     await interaction.response.defer(ephemeral=True)
 
-    player_weights = get_guild_player_weights(guild_id)
-
     try:
-        team_a, team_b, formation = generate_random_teams(
-            players,
-            state.lobby,
-            player_weights,
-        )
+        if required_players == 16:
+            player_elos = {uid: player_elo.get(players[uid]["ign"]) for uid in state.lobby}
+            team_a, team_b, formation = generate_random_teams(
+                players, state.lobby, player_elos=player_elos
+            )
+        else:
+            team_a, team_b, formation = generate_random_teams(
+                players, state.lobby, get_guild_player_weights(guild_id)
+            )
     except ValueError as error:
         await interaction.followup.send(str(error), ephemeral=True)
         return
@@ -1320,15 +1325,14 @@ async def run_startdraft(interaction: discord.Interaction):
     if formation.get("uses_full_optimizer"):
         def build_debug_team(team, prefix):
             return {
-                "weight": int(formation[f"{prefix}_weight"]),
+                "elo": formation[f"{prefix}_elo"],
                 "composition_penalty": formation[f"{prefix}_composition_penalty"],
-                "effective_strength": int(formation[f"{prefix}_effective_strength"]),
                 "off_role_count": formation[f"{prefix}_off_role_count"],
                 "players": [
                     {
                         "user_id": user_id,
                         "ign": players[user_id]["ign"],
-                        "weight": int(player_weights.get(user_id, 0)),
+                        "elo": player_elos[user_id],
                     }
                     for user_id, _role in team
                 ],
@@ -1337,10 +1341,7 @@ async def run_startdraft(interaction: discord.Interaction):
         state.last_balance_debug = {
             "team_a": build_debug_team(team_a, "team_a"),
             "team_b": build_debug_team(team_b, "team_b"),
-            "strength_difference": abs(
-                int(formation["team_a_effective_strength"])
-                - int(formation["team_b_effective_strength"])
-            ),
+            "elo_gap": formation["elo_gap"],
             "optimizer_score": formation["score"],
         }
     else:
@@ -1362,7 +1363,7 @@ async def run_startdraft(interaction: discord.Interaction):
             "**Mode:** Random Draft\n\n"
             f"**Team A Comp:** {formation['team_a']}\n"
             f"**Team B Comp:** {formation['team_b']}\n"
-            f"**Balancing Score:** {formation['score']} lower is better\n\n"
+            f"**Team Elo gap:** {formation['elo_gap']}\n\n"
             "### Team A\n"
             f"{team_text(guild_id, team_a)}\n\n"
             "### Team B\n"
@@ -1439,16 +1440,15 @@ async def handle_owner_prefix_message(message: discord.Message):
                 team = debug[team_key]
                 lines = [
                     f"**Team {team_name}**",
-                    f"Hidden weight total: {team['weight']:+d}",
+                    f"Team Elo total: {team['elo']}",
                     f"Composition penalty: {team['composition_penalty']}",
-                    f"Effective strength: {team['effective_strength']:+d}",
                     f"Off-role slots: {team['off_role_count']}",
-                    "Player weights:",
+                    "Player Elo:",
                 ]
 
                 for player in team["players"]:
                     lines.append(
-                        f"- {player['ign']}: {player['weight']:+d}"
+                        f"- {player['ign']}: {player['elo']}"
                     )
 
                 return "\n".join(lines)
@@ -1457,8 +1457,8 @@ async def handle_owner_prefix_message(message: discord.Message):
                 "**Last Random Draft — Hidden Balance Debug**\n\n"
                 f"{format_team('team_a', 'A')}\n\n"
                 f"{format_team('team_b', 'B')}\n\n"
-                f"Effective-strength difference: {debug['strength_difference']}\n"
-                f"Final optimizer score: {debug['optimizer_score']}"
+                f"Team Elo gap: {debug['elo_gap']}\n"
+                f"Role fit penalty: {debug['optimizer_score']}"
             )
 
         try:
@@ -1510,7 +1510,7 @@ async def handle_owner_prefix_message(message: discord.Message):
         if points == 0:
             response = f"Cleared {player_data['ign']}'s adjustment."
         else:
-            response = f"Set {player_data['ign']} to {points:+d}."
+            response = f"Set {player_data['ign']} to {points:+d}. 8v8 Random Draft uses GvG Report Elo."
 
     # Never confirm the adjustment in a public channel.
     try:
@@ -1741,6 +1741,7 @@ def add_player(guild_id, user_id, location):
 
     state.last_signup_time = time.time()
     save_lobby_state(guild_id)
+    player_elo.prefetch(player["ign"])
 
     if location == "lobby" and len(state.lobby) >= state.lobby_size:
         queue_lobby_full_notification(guild_id)

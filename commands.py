@@ -100,6 +100,7 @@ def register_player_commands(bot):
             svc.players[user_id]["roles"],
             has_played_backline=svc.players[user_id].get("has_played_backline", False),
         )
+        svc.player_elo.prefetch(ign)
         await interaction.response.send_message(
             f"Registered your IGN as **{ign}**.",
             ephemeral=True,

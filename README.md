@@ -103,6 +103,10 @@ Random Draft automatically:
 - Assigns final roles
 - Saves the completed draft to history
 
+In 8v8, Start Draft picks the closest team Elo totals among the finalists with
+the best role fit. The bot looks up all-time GvG Report Elo in the background
+and uses 1,500 until it finds a unique, rated player or character name.
+
 ### Captain Draft
 
 Captain Draft allows players to volunteer as captains.
@@ -215,7 +219,7 @@ Scheduled events support:
 Install dependencies:
 
 ```bash
-python -m pip install discord.py python-dotenv tzdata
+python -m pip install discord.py aiohttp python-dotenv tzdata
 ```
 
 Create a `.env` file:

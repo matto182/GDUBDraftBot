@@ -3,7 +3,7 @@ from discord import app_commands
 
 from commands import register_commands
 from config import TOKEN
-from database import init_db
+from database import init_db, signed_player_names
 import draft_service as svc
 from views import DraftBoardView
 from scheduled_events import init_events, event_loop, EventBoard, db
@@ -23,6 +23,8 @@ class MyBot(discord.Client):
         init_events()
         svc.set_bot(self)
         svc.load_players()
+        for ign in signed_player_names():
+            svc.player_elo.prefetch(ign)
         register_commands(self)
 
         await self.tree.sync()

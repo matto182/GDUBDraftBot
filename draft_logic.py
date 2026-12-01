@@ -39,7 +39,6 @@ PREFERENCE_COST = {0: 0, 1: 20, 2: 60, 3: 120, 4: 220}
 HISTORICAL_BACKLINE_COST = 700
 OFF_ROLE_COST = 3000
 COMPOSITION_QUALITY_WEIGHT = 0.10
-EXTREME_WEIGHT_THRESHOLD = 200
 
 
 # ========================================================================
@@ -48,7 +47,7 @@ EXTREME_WEIGHT_THRESHOLD = 200
 
 from functools import lru_cache
 
-from config import BACKLINE_ROLES, normalize_roles
+from config import BACKLINE_ROLES, DEFAULT_PLAYER_ELO, normalize_roles
 
 def role_sort_key(assigned_role):
     return ROLE_ORDER.get(assigned_role, 99)
@@ -204,52 +203,8 @@ def optimize_team_roles(players, team):
 # BALANCE SCORING
 # ========================================================================
 
-def team_weight(team_result, player_weights):
-    return sum(
-        player_weights.get(user_id, 0)
-        for user_id, _role in team_result["team"]
-    )
-
-def effective_team_strength(team_result, player_weights):
-    # Debug-only summary. Team selection itself uses explicit weight difference
-    # plus composition quality in score_match below.
-    return team_weight(team_result, player_weights) - team_result["score"]
-
-def _extreme_rule_is_feasible(lobby, player_weights):
-    strong = sum(
-        1 for user_id in lobby
-        if player_weights.get(user_id, 0) >= EXTREME_WEIGHT_THRESHOLD
-    )
-    weak = sum(
-        1 for user_id in lobby
-        if player_weights.get(user_id, 0) <= -EXTREME_WEIGHT_THRESHOLD
-    )
-    return strong <= 2 and weak <= 2
-
-def _violates_extreme_stack(team_ids, player_weights):
-    strong = sum(
-        1 for user_id in team_ids
-        if player_weights.get(user_id, 0) >= EXTREME_WEIGHT_THRESHOLD
-    )
-    weak = sum(
-        1 for user_id in team_ids
-        if player_weights.get(user_id, 0) <= -EXTREME_WEIGHT_THRESHOLD
-    )
-    return strong > 1 or weak > 1
-
-def score_match(team_a_result, team_b_result, player_weights):
-    weight_a = team_weight(team_a_result, player_weights)
-    weight_b = team_weight(team_b_result, player_weights)
-    weight_difference = abs(weight_a - weight_b)
-
-    composition_total = team_a_result["score"] + team_b_result["score"]
-    composition_difference = abs(team_a_result["score"] - team_b_result["score"])
-
-    return (
-        weight_difference
-        + (composition_total * COMPOSITION_QUALITY_WEIGHT)
-        + (composition_difference * 0.05)
-    )
+def _composition_score(penalty_a, penalty_b):
+    return (penalty_a + penalty_b) * COMPOSITION_QUALITY_WEIGHT + abs(penalty_a - penalty_b) * 0.05
 
 
 # ========================================================================
@@ -327,19 +282,19 @@ def _split_has_required_coverage(
     return True
 
 
-def _generate_full_8v8_teams(players, lobby, player_weights=None):
-    """Build two balanced teams while respecting role fit and hidden weights."""
-    player_weights = player_weights or {}
+def _generate_full_8v8_teams(players, lobby, player_elos):
+    """Prefer the best role fit, then the closest team Elo totals."""
     lobby = tuple(lobby)
 
     if len(lobby) != 16:
         raise ValueError("Random draft requires exactly 16 players.")
 
     role_cache = _build_role_cache(players, lobby)
+    elos = player_elos or {}
+    total_elo = sum(elos.get(uid, DEFAULT_PLAYER_ELO) for uid in lobby)
     all_players = frozenset(lobby)
     seen_splits = set()
     quick_candidates = []
-    enforce_extreme_rule = _extreme_rule_is_feasible(lobby, player_weights)
 
     # When the lobby has enough explicitly registered players to put one of
     # these roles on each team, reject splits that fail that basic structure.
@@ -378,21 +333,9 @@ def _generate_full_8v8_teams(players, lobby, player_weights=None):
         ):
             continue
 
-        if enforce_extreme_rule and (
-            _violates_extreme_stack(split_key[0], player_weights)
-            or _violates_extreme_stack(split_key[1], player_weights)
-        ):
-            continue
-
         penalty_a = _quick_team_penalty(split_key[0], role_cache, players)
         penalty_b = _quick_team_penalty(split_key[1], role_cache, players)
-        weight_a = sum(player_weights.get(uid, 0) for uid in split_key[0])
-        weight_b = sum(player_weights.get(uid, 0) for uid in split_key[1])
-        quick_score = (
-            abs(weight_a - weight_b)
-            + ((penalty_a + penalty_b) * COMPOSITION_QUALITY_WEIGHT)
-            + (abs(penalty_a - penalty_b) * 0.05)
-        )
+        quick_score = _composition_score(penalty_a, penalty_b)
         quick_candidates.append((quick_score, split_key))
 
     # If role overlap or unusual registrations make the strict filters produce
@@ -400,7 +343,6 @@ def _generate_full_8v8_teams(players, lobby, player_weights=None):
     # live draft. Exact role costs will still strongly prefer proper backline
     # and at least one Frontline.
     if not quick_candidates:
-        enforce_extreme_rule = False
         seen_splits.clear()
         while len(seen_splits) < QUICK_SPLIT_SAMPLES:
             team_a_set = frozenset(random.sample(lobby, 8))
@@ -413,13 +355,7 @@ def _generate_full_8v8_teams(players, lobby, player_weights=None):
             seen_splits.add(split_key)
             penalty_a = _quick_team_penalty(split_key[0], role_cache, players)
             penalty_b = _quick_team_penalty(split_key[1], role_cache, players)
-            weight_a = sum(player_weights.get(uid, 0) for uid in split_key[0])
-            weight_b = sum(player_weights.get(uid, 0) for uid in split_key[1])
-            quick_score = (
-                abs(weight_a - weight_b)
-                + ((penalty_a + penalty_b) * COMPOSITION_QUALITY_WEIGHT)
-                + (abs(penalty_a - penalty_b) * 0.05)
-            )
+            quick_score = _composition_score(penalty_a, penalty_b)
             quick_candidates.append((quick_score, split_key))
 
     quick_candidates.sort(key=lambda item: item[0])
@@ -443,24 +379,25 @@ def _generate_full_8v8_teams(players, lobby, player_weights=None):
     for _quick_score, split_key in finalists:
         team_a_result = evaluate_team(split_key[0])
         team_b_result = evaluate_team(split_key[1])
-        score = score_match(team_a_result, team_b_result, player_weights)
-
+        role_score = _composition_score(team_a_result["score"], team_b_result["score"])
+        team_a_elo = sum(elos.get(uid, DEFAULT_PLAYER_ELO) for uid in split_key[0])
+        team_b_elo = total_elo - team_a_elo
+        score = (role_score, abs(team_a_elo - team_b_elo))
         if best_score is None or score < best_score:
             best_score = score
-            best_result = (team_a_result, team_b_result)
+            best_result = (team_a_result, team_b_result, team_a_elo, team_b_elo)
 
     if best_result is None:
         raise ValueError("Could not generate a random draft from this lobby.")
 
-    team_a_result, team_b_result = best_result
+    team_a_result, team_b_result, team_a_elo, team_b_elo = best_result
     formation = {
-        "score": round(best_score, 2),
+        "score": round(best_score[0], 2),
         "team_a": team_a_result["formation"],
         "team_b": team_b_result["formation"],
-        "team_a_weight": team_weight(team_a_result, player_weights),
-        "team_b_weight": team_weight(team_b_result, player_weights),
-        "team_a_effective_strength": effective_team_strength(team_a_result, player_weights),
-        "team_b_effective_strength": effective_team_strength(team_b_result, player_weights),
+        "team_a_elo": team_a_elo,
+        "team_b_elo": team_b_elo,
+        "elo_gap": best_score[1],
         "team_a_composition_penalty": team_a_result["score"],
         "team_b_composition_penalty": team_b_result["score"],
         "team_a_off_role_count": team_a_result["off_role_count"],
@@ -470,7 +407,6 @@ def _generate_full_8v8_teams(players, lobby, player_weights=None):
         "candidate_splits_checked": len(seen_splits),
         "exact_splits_checked": len(finalists),
         "unique_teams_evaluated": len(team_eval_cache),
-        "extreme_stack_rule_enforced": enforce_extreme_rule,
     }
     return team_a_result["team"], team_b_result["team"], formation
 
@@ -670,7 +606,7 @@ def _generate_fully_random_teams(players, lobby, player_weights):
     return team_a, team_b, formation
 
 
-def generate_random_teams(players, lobby, player_weights=None):
+def generate_random_teams(players, lobby, player_weights=None, *, player_elos=None):
     """Generate teams using the rules for the currently configured lobby size."""
     player_weights = player_weights or {}
     lobby = tuple(lobby)
@@ -679,12 +615,12 @@ def generate_random_teams(players, lobby, player_weights=None):
     if lobby_size < 2 or lobby_size > 16:
         raise ValueError("Random draft requires between 2 and 16 players.")
 
-    # Preserve the existing full 8v8 optimizer exactly for the standard lobby.
+    # Only the standard lobby uses rating-balanced finalists.
     if lobby_size == 16:
         team_a, team_b, formation = _generate_full_8v8_teams(
             players,
             lobby,
-            player_weights,
+            player_elos,
         )
         formation["uses_full_optimizer"] = True
         return team_a, team_b, formation

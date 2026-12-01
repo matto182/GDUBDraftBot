@@ -7,6 +7,7 @@ TOKEN = os.getenv("TOKEN")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "players.db")
+DEFAULT_PLAYER_ELO = 1500
 
 ROLES = [
     "Frontline",
